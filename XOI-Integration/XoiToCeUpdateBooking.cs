@@ -4,8 +4,7 @@ using System.Threading.Tasks;
 using System.Linq;
 using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Azure.WebJobs;
-using Microsoft.Azure.WebJobs.Extensions.Http;
+using Microsoft.Azure.Functions.Worker;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
@@ -18,14 +17,22 @@ using XOI_Integration.DataverseRepository.Operations;
 
 namespace XOI_Integration
 {
-    public static class XoiToCeUpdateBooking
+    public class XoiToCeUpdateBooking
     {
         private static readonly ConcurrentDictionary<string, DateTime> Recent = new();
 
-        [FunctionName("XoiToCeUpdateBooking")]
-        public static async Task<IActionResult> Run(
-            [HttpTrigger(AuthorizationLevel.Function, "post", Route = null)] HttpRequest req,
-            ILogger _log)
+        // The isolated worker injects the logger through the constructor; it can no longer
+        // be a function parameter. Same name as the old parameter so the body is unchanged.
+        private readonly ILogger _log;
+
+        public XoiToCeUpdateBooking(ILogger<XoiToCeUpdateBooking> log)
+        {
+            _log = log;
+        }
+
+        [Function("XoiToCeUpdateBooking")]
+        public async Task<IActionResult> Run(
+            [HttpTrigger(AuthorizationLevel.Function, "post", Route = null)] HttpRequest req)
         {
             DataverseApi.Initialize(
                 Environment.GetEnvironmentVariable("DataverseConnectionString"));

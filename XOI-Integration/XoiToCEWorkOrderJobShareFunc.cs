@@ -1,4 +1,4 @@
-﻿using Microsoft.Azure.WebJobs;
+﻿using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
@@ -19,15 +19,23 @@ namespace XOI_Integration
 {
     public class XoiToCEWorkOrderJobShareFunc
     {
-        [FunctionName("XoiToCEWorkOrderJobShare")]
+        // The isolated worker injects the logger through the constructor; it can no longer
+        // be a function parameter. Named `log` so the body is unchanged.
+        private readonly ILogger log;
+
+        public XoiToCEWorkOrderJobShareFunc(ILogger<XoiToCEWorkOrderJobShareFunc> logger)
+        {
+            log = logger;
+        }
+
+        [Function("XoiToCEWorkOrderJobShare")]
         public async Task RunAsync(
             [ServiceBusTrigger("xoitoceworkorderjobshare", Connection = "SBConnection")]
-            string message,
-            ILogger log)
+            string message)
         {
             // Build marker: three rounds of diagnosis were spent unable to tell which
             // build was live. If this line is absent from the log, the deployment is old.
-            log.LogWarning("XoiToCEWorkOrderJobShare triggered. [build: job-owner-resolution-v2]");
+            log.LogWarning("XoiToCEWorkOrderJobShare triggered. [build: dotnet10-isolated-v1]");
             DataverseApi.Initialize(Environment.GetEnvironmentVariable("DataverseConnectionString"));
 
             Guid bookingId = DeserializeJSON.GetBookableResourceBookingId(message);
