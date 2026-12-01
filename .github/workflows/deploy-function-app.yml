@@ -1,0 +1,54 @@
+# Builds XOI-Integration and deploys it to a Function App.
+#
+# Run manually: GitHub -> Actions -> "Deploy Function App" -> Run workflow, then pick
+#   - "Use workflow from": the branch to deploy (e.g. Migrate-DotNet10-Isolated)
+#   - environment: which Function App to deploy to
+#
+# Each target is a GitHub Environment (Settings -> Environments) holding:
+#   - variable FUNCTION_APP_NAME                 e.g. xoi-integration-uat
+#   - secret   AZURE_FUNCTIONAPP_PUBLISH_PROFILE  the app's downloaded publish profile
+#
+# The Function App's runtime settings (FUNCTIONS_WORKER_RUNTIME, .NET version) must
+# match the branch being deployed — this workflow deploys code only, it does not
+# change app settings.
+
+name: Deploy Function App
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        required: true
+        options:
+          - uat
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - name: Check out ${{ github.ref_name }}
+        uses: actions/checkout@v4
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            10.0.x
+
+      - name: Build
+        run: dotnet publish XOI-Integration/XOI-Integration.csproj -c Release -o ./output
+
+      - name: Deploy ${{ github.ref_name }} to ${{ vars.FUNCTION_APP_NAME }}
+        uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ vars.FUNCTION_APP_NAME }}
+          package: ./output
+          publish-profile: ${{ secrets.AZURE_FUNCTIONAPP_PUBLISH_PROFILE }}
