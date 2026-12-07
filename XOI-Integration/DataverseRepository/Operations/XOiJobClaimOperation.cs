@@ -70,10 +70,17 @@ namespace XOI_Integration.DataverseRepository.Operations
         {
             DateTime deadline = DateTime.UtcNow + WaitTimeout;
 
+            // Timings: a UAT run spent 27s between the previous step and "Claimed", far
+            // longer than a plain work order update. These show whether the read or the
+            // conditional write (throttling, slow plugins on the table) takes the time.
+            var total = System.Diagnostics.Stopwatch.StartNew();
+
             while (true)
             {
+                var step = System.Diagnostics.Stopwatch.StartNew();
                 Entity record = await Task.Run(() =>
                     DataverseApi.Instance.Retrieve(entityName, recordId, new ColumnSet(JobIdField)));
+                log.LogInformation($"Claim read of {entityName} {recordId} took {step.ElapsedMilliseconds} ms.");
 
                 string value = record.GetAttributeValue<string>(JobIdField);
 
@@ -92,9 +99,13 @@ namespace XOI_Integration.DataverseRepository.Operations
 
                     string marker = NewMarker();
 
-                    if (await TryWriteAsync(log, entityName, recordId, record.RowVersion, marker))
+                    step.Restart();
+                    bool won = await TryWriteAsync(log, entityName, recordId, record.RowVersion, marker);
+                    log.LogInformation($"Claim conditional write on {entityName} {recordId} took {step.ElapsedMilliseconds} ms ({(won ? "won" : "lost")}).");
+
+                    if (won)
                     {
-                        log.LogInformation($"Claimed XOi job creation for {entityName} {recordId} ({marker}).");
+                        log.LogInformation($"Claimed XOi job creation for {entityName} {recordId} ({marker}) after {total.ElapsedMilliseconds} ms.");
                         return new Claim { EntityName = entityName, RecordId = recordId, Marker = marker };
                     }
 

@@ -64,6 +64,19 @@ public class XOiToBookableResourceDataHandler
 
             _log.LogInformation($"📌 XOi JobId received: {jobId}");
 
+            // Which deep links XOi actually returned. A missing link here is what later
+            // bookings on the job end up without, so make it visible.
+            string Status(string url) => string.IsNullOrWhiteSpace(url) ? "MISSING" : "ok";
+            _log.Log(
+                string.IsNullOrWhiteSpace(result.XoiVisionJobURL) || string.IsNullOrWhiteSpace(result.XoiVisionWebURL)
+                    ? LogLevel.Warning
+                    : LogLevel.Information,
+                $"XOi {operationType} returned links for job {jobId} — " +
+                $"jobUrl (mobile editJob): {Status(result.XoiVisionJobURL)}, " +
+                $"webUrl (web viewJob): {Status(result.XoiVisionWebURL)}, " +
+                $"shareUrl: {Status(result.XoiVisionJobShareURL)}" +
+                (operationType == OperationType.Update ? " (updateJob never returns a share link; existing one is kept)" : ""));
+
             // The booking is written BEFORE the work order on purpose. Messages waiting on
             // the job-creation claim are released the moment the work order shows the job
             // ID, and they then look up the first booking by that ID to copy its details —

@@ -35,7 +35,7 @@ namespace XOI_Integration
         {
             // Build marker: three rounds of diagnosis were spent unable to tell which
             // build was live. If this line is absent from the log, the deployment is old.
-            log.LogWarning("XoiToCEWorkOrderJobShare triggered. [build: dotnet10-isolated-v1]");
+            log.LogWarning("XoiToCEWorkOrderJobShare triggered. [build: notes-deeplinks-v1]");
             DataverseApi.Initialize(Environment.GetEnvironmentVariable("DataverseConnectionString"));
 
             Guid bookingId = DeserializeJSON.GetBookableResourceBookingId(message);
@@ -117,14 +117,24 @@ namespace XOI_Integration
 
                 Guid firstBookingId = await BookableResourceBookingOperation.GetBookableResourceBookingIdAsync(existingJobId);
 
+                var xoiOp = new XOiOperation(log);
+
+                // getJob is needed at most once per run: by the link copy when no booking
+                // holds the deep links, and by the assignee check below.
+                var jobCache = new XOiJobCache(xoiOp, existingJobId);
+
+                // Runs even when no booking carries the job ID yet, so the current booking
+                // still gets the job and its links (rebuilt from XOi if necessary).
+                await BookableResourceBookingOperation.CopyJobDetailsToCurrentAsync(
+                    log,
+                    bookingId,
+                    existingJobId,
+                    jobCache.GetAsync
+                );
+
                 if (firstBookingId != Guid.Empty)
                 {
                     log.LogInformation($"Found first booking: {firstBookingId}");
-
-                    await BookableResourceBookingOperation.CopyJobDetailsToCurrentAsync(
-                        bookingId,
-                        firstBookingId
-                    );
 
                     // XOi supports a single assignee per job — "Currently only one Assignee
                     // ID is supported" — and that assignee is the job owner, the only one
@@ -164,14 +174,12 @@ namespace XOI_Integration
                     var allEmails = new HashSet<string>(new[] { ownerEmail }, StringComparer.OrdinalIgnoreCase);
                     jobData.AssigneeIds = allEmails.ToList();
 
-                    var xoiOp = new XOiOperation(log);
-
                     // Skip the XOi mutation when the assignee already matches what XOi holds.
                     // The Booking Update plugin fires on all attributes and re-fires on the
                     // writes made just above, so without this every re-trigger sent another
                     // updateJob. Splitting on commas normalises any legacy value left by the
                     // earlier joined-string payload so those compare correctly too.
-                    var currentJob = await xoiOp.GetJobAsync(existingJobId);
+                    var currentJob = await jobCache.GetAsync();
                     var xoiEmails = new HashSet<string>(
                         (currentJob?.AssigneeIds ?? new List<string>())
                             .SelectMany(id => (id ?? string.Empty).Split(','))
@@ -240,6 +248,22 @@ namespace XOI_Integration
             await IntegrationLogOperation.CreateLogAsync(bookingId, xData);
 
             log.LogInformation("XoiToCEWorkOrderJobShare completed");
+        }
+
+        // Fetches the XOi job once per run and hands the same result to every caller.
+        private sealed class XOiJobCache
+        {
+            private readonly XOiOperation _xoiOp;
+            private readonly string _jobId;
+            private Task<XOiJobInfo> _job;
+
+            public XOiJobCache(XOiOperation xoiOp, string jobId)
+            {
+                _xoiOp = xoiOp;
+                _jobId = jobId;
+            }
+
+            public Task<XOiJobInfo> GetAsync() => _job ??= _xoiOp.GetJobAsync(_jobId);
         }
 
         // Read fresh on every call, like ExcludedWorkflowNames, so the app setting can be

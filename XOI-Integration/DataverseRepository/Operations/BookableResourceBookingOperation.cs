@@ -23,14 +23,26 @@ namespace XOI_Integration.DataverseRepository.Operations
         {
             Entity entity = new Entity("bookableresourcebooking") { Id = id };
 
-            entity["sisps_xoi_vision_jobid"] = x.XOiVisionJobId;
-            entity["sisps_xoi_vision_joburl"] = x.XoiVisionJobURL;
-            entity["sisps_xoi_vision_jobshareurl"] = x.XoiVisionJobShareURL;
+            // Only write values XOi actually returned. updateJob never returns a public
+            // share link, so writing every field used to wipe the booking's existing share
+            // URL (and any link XOi left out) — and later bookings then copied the blanks.
+            SetIfPresent(entity, "sisps_xoi_vision_jobid", x.XOiVisionJobId);
+            SetIfPresent(entity, "sisps_xoi_vision_joburl", x.XoiVisionJobURL);
+            SetIfPresent(entity, "sisps_xoi_vision_jobshareurl", x.XoiVisionJobShareURL);
 
             // 03042026 Always use VisionWeb.ViewJob URL for webjoburl — ContributeToJob URL belongs to a different field and must not go here
-            entity["sisps_xoi_vision_webjoburl"] = x.XoiVisionWebURL;
+            SetIfPresent(entity, "sisps_xoi_vision_webjoburl", x.XoiVisionWebURL);
+
+            if (entity.Attributes.Count == 0)
+                return;
 
             await DataverseApi.Instance.UpdateAsync(entity);
+        }
+
+        private static void SetIfPresent(Entity entity, string field, string value)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+                entity[field] = value;
         }
         //Hash
         private static string ComputeHash(string input)
@@ -271,41 +283,60 @@ namespace XOI_Integration.DataverseRepository.Operations
             // the summary in XOi) → update that note in place; otherwise create.
             // Append-only + exact-hash dedup produced duplicates whenever the summary
             // evolved or two webhook retries raced — update-in-place removes both modes.
-            string hash = ComputeHash(noteText);
+            //
+            // Notes are matched by WORKFLOW JOB ID, not workflow name. Two runs of the same
+            // XOi workflow template on one booking share a name, so name matching made the
+            // second workflow overwrite the first one's note. acl_xoisummaryhash now holds a
+            // key derived from the workflow job ID (see WorkflowNoteKey); notes written
+            // before this change still hold a hash of their text and are matched by name
+            // once, then stamped with their workflow's key.
+            string workflowKey = WorkflowNoteKey(summary.WorkflowId);
             var existingNotes = await GetNotesForBookingAsync(currentBookingId);
 
-            if (existingNotes.Any(n =>
-                    string.Equals(n.Hash, hash, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(n.Note, noteText, StringComparison.Ordinal)))
-            {
-                log.LogInformation($"Duplicate note detected via hash for booking {currentBookingId} — skipped.");
-                return;
-            }
+            log.LogInformation(
+                $"Booking {currentBookingId} has {existingNotes.Count} note(s); " +
+                $"{existingNotes.Count(n => IsWorkflowNoteKey(n.Hash))} keyed by workflow. " +
+                $"Looking for workflowJobId {summary.WorkflowId ?? "none"} (key {workflowKey ?? "none"}).");
 
-            string workflowPrefix = $"[{summary.WorkflowName}]";
-            var workflowNote = existingNotes.FirstOrDefault(n =>
-                !string.IsNullOrEmpty(n.Note) &&
-                n.Note.StartsWith(workflowPrefix, StringComparison.OrdinalIgnoreCase));
+            // 1. This workflow already has its own note
+            var workflowNote = workflowKey == null
+                ? null
+                : existingNotes.FirstOrDefault(n => string.Equals(n.Hash, workflowKey, StringComparison.Ordinal));
 
             if (workflowNote != null)
             {
-                Entity updateNote = new Entity("msdyn_bookableresourcebookingquicknote", workflowNote.NoteId)
+                if (string.Equals(workflowNote.Note, noteText, StringComparison.Ordinal))
                 {
-                    ["msdyn_text"] = noteText,
-                    ["acl_xoisummaryhash"] = hash
-                };
+                    log.LogInformation($"Note {workflowNote.NoteId} for workflowJobId {summary.WorkflowId} is unchanged — skipped.");
+                    return;
+                }
 
-                await DataverseApi.Instance.UpdateAsync(updateNote);
-
-                log.LogInformation($"Existing note {workflowNote.NoteId} for workflow '{summary.WorkflowName}' updated in place for booking {currentBookingId}");
+                await UpdateNoteAsync(workflowNote.NoteId, noteText, workflowKey);
+                log.LogInformation($"Note {workflowNote.NoteId} for workflowJobId {summary.WorkflowId} updated in place (summary changed) on booking {currentBookingId}");
                 return;
             }
 
+            // 2. A note written before workflow keys existed, for a workflow of this name.
+            //    Claim it for this workflow so it is matched by key from now on.
+            string workflowPrefix = $"[{summary.WorkflowName}]";
+            var legacyNote = existingNotes.FirstOrDefault(n =>
+                !IsWorkflowNoteKey(n.Hash) &&
+                !string.IsNullOrEmpty(n.Note) &&
+                n.Note.StartsWith(workflowPrefix, StringComparison.OrdinalIgnoreCase));
+
+            if (legacyNote != null)
+            {
+                await UpdateNoteAsync(legacyNote.NoteId, noteText, workflowKey ?? ComputeHash(noteText));
+                log.LogInformation($"Legacy note {legacyNote.NoteId} ('{summary.WorkflowName}') claimed for workflowJobId {summary.WorkflowId} and updated on booking {currentBookingId}");
+                return;
+            }
+
+            // 3. First note for this workflow on this booking
             Entity note = new Entity("msdyn_bookableresourcebookingquicknote")
             {
                 ["msdyn_quicknote_lookup_entity"] = new EntityReference("bookableresourcebooking", currentBookingId),
                 ["msdyn_text"] = noteText,
-                ["acl_xoisummaryhash"] = hash
+                ["acl_xoisummaryhash"] = workflowKey ?? ComputeHash(noteText)
             };
 
             if (tech.UserId.HasValue && tech.UserId.Value != Guid.Empty)
@@ -315,7 +346,32 @@ namespace XOI_Integration.DataverseRepository.Operations
 
             await DataverseApi.Instance.CreateAsync(note);
 
-            log.LogInformation($"Note created for booking {currentBookingId}");
+            log.LogInformation($"Note created for workflowJobId {summary.WorkflowId} on booking {currentBookingId}");
+        }
+
+        // acl_xoisummaryhash holds this key for notes written by the workflow-keyed logic.
+        // "wf:" + 61 hex chars = 64 characters, the same length as the SHA-256 text hashes
+        // already stored there, so it fits the existing column. Those text hashes are pure
+        // upper-case hex and never contain ':', which is how the two kinds are told apart.
+        private const string WorkflowNoteKeyPrefix = "wf:";
+
+        private static string WorkflowNoteKey(string workflowJobId) =>
+            string.IsNullOrWhiteSpace(workflowJobId)
+                ? null
+                : WorkflowNoteKeyPrefix + ComputeHash(workflowJobId.Trim()).Substring(0, 61);
+
+        private static bool IsWorkflowNoteKey(string value) =>
+            value != null && value.StartsWith(WorkflowNoteKeyPrefix, StringComparison.Ordinal);
+
+        private static async Task UpdateNoteAsync(Guid noteId, string text, string key)
+        {
+            Entity update = new Entity("msdyn_bookableresourcebookingquicknote", noteId)
+            {
+                ["msdyn_text"] = text,
+                ["acl_xoisummaryhash"] = key
+            };
+
+            await DataverseApi.Instance.UpdateAsync(update);
         }
 
         /*  public static async Task CreateBookableResourceBookingNoteAsync(
@@ -435,82 +491,149 @@ namespace XOI_Integration.DataverseRepository.Operations
         // =========================================================
         // COPY JOB DETAILS ACROSS BOOKINGS
         // =========================================================
-        public static async Task CopyJobDetailsToCurrentAsync(
-    Guid currentBookingId,
-    Guid sourceBookingId)
-        {
-            // Self-write loop guard: copying a booking's own values back onto itself
-            // still fires the "Booking Update" plugin, which re-queues this function forever.
-            if (currentBookingId == sourceBookingId)
-                return;
+        // Gives the current booking the job's ID and links.
+        //
+        // It used to copy blindly from the job's OLDEST booking: when that booking had
+        // no deep link, every later booking copied the blanks (overwriting anything they
+        // had), and the oldest booking could never repair itself. Now:
+        //   - each link comes from the oldest booking that actually HAS it;
+        //   - if no booking has the deep links, they are rebuilt from XOi getJob;
+        //   - a value is never replaced by a blank;
+        //   - only changed fields are written (an Update re-fires the Booking Update
+        //     plugin, so writing unchanged values would re-queue this function).
+        // XOi only returns the public share link from createJob, so a share link no
+        // booking holds cannot be rebuilt — that is logged.
+        private const string JobIdField = "sisps_xoi_vision_jobid";
+        private const string JobUrlField = "sisps_xoi_vision_joburl";
+        private const string WebJobUrlField = "sisps_xoi_vision_webjoburl";
+        private const string ShareUrlField = "sisps_xoi_vision_jobshareurl";
 
-            QueryExpression query = new QueryExpression("bookableresourcebooking")
+        public static async Task CopyJobDetailsToCurrentAsync(
+            ILogger log,
+            Guid currentBookingId,
+            string jobId,
+            Func<Task<XOiJobInfo>> getXOiJob)
+        {
+            var linkColumns = new ColumnSet(JobIdField, JobUrlField, WebJobUrlField, ShareUrlField);
+
+            var current = await Task.Run(() =>
+                DataverseApi.Instance.Retrieve("bookableresourcebooking", currentBookingId, linkColumns));
+
+            var query = new QueryExpression("bookableresourcebooking")
             {
-                ColumnSet = new ColumnSet(
-                    "sisps_xoi_vision_jobid",
-                    "sisps_xoi_vision_jobshareurl",
-                    "sisps_xoi_vision_webjoburl",
-                    "sisps_xoi_vision_joburl"
-                ),
+                ColumnSet = linkColumns,
                 Criteria = new FilterExpression
                 {
-                    Conditions =
+                    Conditions = { new ConditionExpression(JobIdField, ConditionOperator.Equal, jobId) }
+                },
+                Orders = { new OrderExpression("createdon", OrderType.Ascending) }
+            };
+
+            List<Entity> jobBookings = (await DataverseApi.Instance.RetrieveMultipleAsync(query)).Entities.ToList();
+            List<Entity> others = jobBookings.Where(b => b.Id != currentBookingId).ToList();
+
+            string Value(Entity e, string field) => e?.GetAttributeValue<string>(field);
+            bool Has(Entity e, string field) => !string.IsNullOrWhiteSpace(Value(e, field));
+
+            // Job-level links are the same for every booking: keep the current booking's own
+            // value, otherwise take the oldest other booking's.
+            string webUrl = Has(current, WebJobUrlField)
+                ? Value(current, WebJobUrlField)
+                : Value(others.FirstOrDefault(b => Has(b, WebJobUrlField)), WebJobUrlField);
+
+            string shareUrl = Has(current, ShareUrlField)
+                ? Value(current, ShareUrlField)
+                : Value(others.FirstOrDefault(b => Has(b, ShareUrlField)), ShareUrlField);
+
+            // The mobile job URL carries the job owner in its payload, so it is per booking.
+            // As before, a booking takes the oldest linked booking's URL with its own owner
+            // swapped in — unless it IS that oldest linked booking, which keeps its own.
+            string jobUrl;
+            string jobUrlSource;
+            Entity linkedSource = jobBookings.FirstOrDefault(b => Has(b, JobUrlField));
+
+            if (linkedSource != null && linkedSource.Id == currentBookingId)
             {
-                new ConditionExpression(
-                    "bookableresourcebookingid",
-                    ConditionOperator.Equal,
-                    sourceBookingId)
+                jobUrl = Value(current, JobUrlField);
+                jobUrlSource = "own";
             }
+            else if (linkedSource != null)
+            {
+                jobUrl = ReplaceOwnerInVisionJobUrl(Value(linkedSource, JobUrlField), currentBookingId);
+                jobUrlSource = $"booking {linkedSource.Id}";
+            }
+            else if (Has(current, JobUrlField))
+            {
+                // Current booking not yet tagged with this job ID but already linked
+                jobUrl = Value(current, JobUrlField);
+                jobUrlSource = "own";
+            }
+            else
+            {
+                jobUrl = null;
+                jobUrlSource = "none";
+            }
+
+            // No booking on the job holds the deep links — rebuild them from XOi
+            if (string.IsNullOrWhiteSpace(jobUrl) || string.IsNullOrWhiteSpace(webUrl))
+            {
+                log.LogWarning(
+                    $"No booking on XOi job {jobId} holds " +
+                    $"{(string.IsNullOrWhiteSpace(jobUrl) ? "the mobile job URL" : "")}" +
+                    $"{(string.IsNullOrWhiteSpace(jobUrl) && string.IsNullOrWhiteSpace(webUrl) ? " or " : "")}" +
+                    $"{(string.IsNullOrWhiteSpace(webUrl) ? "the web job URL" : "")} — fetching deep links from XOi.");
+
+                XOiJobInfo xoiJob = null;
+                try
+                {
+                    xoiJob = await getXOiJob();
                 }
-            };
+                catch (Exception ex)
+                {
+                    log.LogError(ex, $"Fetching deep links from XOi for job {jobId} failed.");
+                }
 
-            var response = await DataverseApi.Instance.RetrieveMultipleAsync(query);
-            var source = response.Entities.FirstOrDefault();
-            if (source == null) return;
+                if (string.IsNullOrWhiteSpace(jobUrl) && !string.IsNullOrWhiteSpace(xoiJob?.VisionMobileUrl))
+                {
+                    jobUrl = ReplaceOwnerInVisionJobUrl(xoiJob.VisionMobileUrl, currentBookingId);
+                    jobUrlSource = "XOi getJob";
+                }
 
-            string newJobId = source.GetAttributeValue<string>("sisps_xoi_vision_jobid");
-            string newShareUrl = source.GetAttributeValue<string>("sisps_xoi_vision_jobshareurl");
-            string newWebJobUrl = source.GetAttributeValue<string>("sisps_xoi_vision_webjoburl");
-
-            //  Replace ONLY owner email in job URL
-            string sourceJobUrl = source.GetAttributeValue<string>("sisps_xoi_vision_joburl");
-            string newJobUrl = !string.IsNullOrWhiteSpace(sourceJobUrl)
-                ? ReplaceOwnerInVisionJobUrl(sourceJobUrl, currentBookingId)
-                : null;
-
-            // No-op guard: Dataverse fires plugins on Update even when values are unchanged,
-            // so skip the write entirely when the booking already carries these exact values.
-            var current = await Task.Run(() =>
-                DataverseApi.Instance.Retrieve(
-                    "bookableresourcebooking",
-                    currentBookingId,
-                    new ColumnSet(
-                        "sisps_xoi_vision_jobid",
-                        "sisps_xoi_vision_jobshareurl",
-                        "sisps_xoi_vision_webjoburl",
-                        "sisps_xoi_vision_joburl"
-                    )));
-
-            bool unchanged =
-                string.Equals(current.GetAttributeValue<string>("sisps_xoi_vision_jobid"), newJobId, StringComparison.Ordinal) &&
-                string.Equals(current.GetAttributeValue<string>("sisps_xoi_vision_jobshareurl"), newShareUrl, StringComparison.Ordinal) &&
-                string.Equals(current.GetAttributeValue<string>("sisps_xoi_vision_webjoburl"), newWebJobUrl, StringComparison.Ordinal) &&
-                (newJobUrl == null || string.Equals(current.GetAttributeValue<string>("sisps_xoi_vision_joburl"), newJobUrl, StringComparison.Ordinal));
-
-            if (unchanged)
-                return;
-
-            Entity update = new Entity("bookableresourcebooking", currentBookingId)
-            {
-                ["sisps_xoi_vision_jobid"] = newJobId,
-                ["sisps_xoi_vision_jobshareurl"] = newShareUrl,
-                ["sisps_xoi_vision_webjoburl"] = newWebJobUrl
-            };
-
-            if (newJobUrl != null)
-            {
-                update["sisps_xoi_vision_joburl"] = newJobUrl;
+                if (string.IsNullOrWhiteSpace(webUrl))
+                    webUrl = xoiJob?.VisionWebUrl;
             }
+
+            if (string.IsNullOrWhiteSpace(shareUrl))
+                log.LogWarning($"No booking on XOi job {jobId} holds a public share link, and XOi only returns it when the job is created — booking {currentBookingId} will have no share link.");
+
+            // Write only what is new or different, and never a blank
+            var update = new Entity("bookableresourcebooking", currentBookingId);
+            var changed = new List<string>();
+
+            void SetIfChanged(string field, string value)
+            {
+                if (!string.IsNullOrWhiteSpace(value) &&
+                    !string.Equals(Value(current, field), value, StringComparison.Ordinal))
+                {
+                    update[field] = value;
+                    changed.Add(field);
+                }
+            }
+
+            SetIfChanged(JobIdField, jobId);
+            SetIfChanged(JobUrlField, jobUrl);
+            SetIfChanged(WebJobUrlField, webUrl);
+            SetIfChanged(ShareUrlField, shareUrl);
+
+            log.LogInformation(
+                $"Job links for booking {currentBookingId} (job {jobId}, {jobBookings.Count} booking(s) on job): " +
+                $"jobUrl={(string.IsNullOrWhiteSpace(jobUrl) ? "MISSING" : "ok")} from {jobUrlSource}, " +
+                $"webUrl={(string.IsNullOrWhiteSpace(webUrl) ? "MISSING" : "ok")}, " +
+                $"shareUrl={(string.IsNullOrWhiteSpace(shareUrl) ? "MISSING" : "ok")}; " +
+                $"{(changed.Count == 0 ? "nothing to write" : "writing " + string.Join(", ", changed))}.");
+
+            if (changed.Count == 0)
+                return;
 
             await DataverseApi.Instance.UpdateAsync(update);
         }
@@ -636,8 +759,17 @@ namespace XOI_Integration.DataverseRepository.Operations
             string jsonPayload =
                 Uri.UnescapeDataString(encodedPayload);
 
-            // ✅ SAFE JSON PARSE (Newtonsoft)
-            JObject payload = JObject.Parse(jsonPayload);
+            // A malformed payload used to throw here and fail the whole booking run.
+            // Keep the URL as it is instead — it still opens the job.
+            JObject payload;
+            try
+            {
+                payload = JObject.Parse(jsonPayload);
+            }
+            catch (JsonException)
+            {
+                return jobUrl;
+            }
 
             //to be removed Commented 22012026//string email = GetTechnicianEmailFromBooking(bookingId);
             // XOi Job Owner override: only the owner can close the job in XOi, so when the
@@ -892,8 +1024,18 @@ namespace XOI_Integration.DataverseRepository.Operations
             string encodedPayload = jobUrl.Substring(payloadIndex + payloadKey.Length);
             string jsonPayload = Uri.UnescapeDataString(encodedPayload);
 
-            var payload = Newtonsoft.Json.Linq.JObject.Parse(jsonPayload);
-            return payload["owner"]?.ToString();
+            // Called for every booking on the job while resolving a webhook. One malformed
+            // URL used to throw and fail the webhook for every workflow on the job; treat it
+            // as "no owner" so only that booking drops out of the email match.
+            try
+            {
+                var payload = Newtonsoft.Json.Linq.JObject.Parse(jsonPayload);
+                return payload["owner"]?.ToString();
+            }
+            catch (Newtonsoft.Json.JsonException)
+            {
+                return null;
+            }
         }
 
         // =========================================================

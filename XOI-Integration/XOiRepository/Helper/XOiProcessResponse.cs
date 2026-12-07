@@ -127,6 +127,12 @@ namespace XOI_Integration.XOiRepository.Helper
                 result.OrderNumber = job.WorkOrderNumber;
                 result.AssigneeIds = job.AssigneeIds;
 
+                // The same deep links createJob returns; used to rebuild a booking's
+                // links when no booking on the job holds them. Mapped the same way as
+                // BuildXOiToBookableResourceData: mobile editJob -> joburl, web viewJob -> webjoburl.
+                result.VisionMobileUrl = job.DeepLinks?.VisionMobile?.EditJob?.Url;
+                result.VisionWebUrl = job.DeepLinks?.VisionWeb?.ViewJob?.Url;
+
                 return result;
             }
             catch
