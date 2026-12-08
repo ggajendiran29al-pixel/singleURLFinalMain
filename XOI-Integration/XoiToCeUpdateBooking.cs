@@ -37,6 +37,8 @@ namespace XOI_Integration
             DataverseApi.Initialize(
                 Environment.GetEnvironmentVariable("DataverseConnectionString"));
 
+            _log.LogWarning("XoiToCeUpdateBooking triggered. [build: notes-deeplinks-v2]");
+
             string raw = await new StreamReader(req.Body).ReadToEndAsync();
             _log.LogInformation($"Webhook triggered: {raw}");
 

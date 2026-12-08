@@ -298,6 +298,14 @@ namespace XOI_Integration.DataverseRepository.Operations
                 $"{existingNotes.Count(n => IsWorkflowNoteKey(n.Hash))} keyed by workflow. " +
                 $"Looking for workflowJobId {summary.WorkflowId ?? "none"} (key {workflowKey ?? "none"}).");
 
+            // Each note's stored key as read back. If a key written earlier shows here as
+            // a plain hash, something else in Dataverse rewrote acl_xoisummaryhash.
+            foreach (var n in existingNotes)
+            {
+                string preview = n.Note == null ? "" : n.Note.Substring(0, Math.Min(60, n.Note.Length)).Replace("\n", " ");
+                log.LogInformation($"  Note {n.NoteId}: key '{n.Hash ?? "null"}', text '{preview}'");
+            }
+
             // 1. This workflow already has its own note
             var workflowNote = workflowKey == null
                 ? null

@@ -35,7 +35,7 @@ namespace XOI_Integration
         {
             // Build marker: three rounds of diagnosis were spent unable to tell which
             // build was live. If this line is absent from the log, the deployment is old.
-            log.LogWarning("XoiToCEWorkOrderJobShare triggered. [build: notes-deeplinks-v1]");
+            log.LogWarning("XoiToCEWorkOrderJobShare triggered. [build: notes-deeplinks-v2]");
             DataverseApi.Initialize(Environment.GetEnvironmentVariable("DataverseConnectionString"));
 
             Guid bookingId = DeserializeJSON.GetBookableResourceBookingId(message);

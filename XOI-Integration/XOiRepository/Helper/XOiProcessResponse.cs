@@ -197,7 +197,19 @@ namespace XOI_Integration.XOiRepository.Helper
                 if (summary?.Documentation == null)
                     return null;
 
-                var doc = summary.Documentation.FirstOrDefault();
+                // The job summary can list documentation for every workflow on the job.
+                // Taking the first entry gave the second workflow the first one's summary,
+                // so prefer the entry for the workflow this webhook is about.
+                var doc = (string.IsNullOrEmpty(workflowJobId)
+                              ? null
+                              : summary.Documentation.FirstOrDefault(d =>
+                                  string.Equals(d?.WorkflowJobId, workflowJobId, StringComparison.OrdinalIgnoreCase)))
+                          ?? summary.Documentation.FirstOrDefault();
+
+                log.LogInformation(
+                    $"Job summary has {summary.Documentation.Count} documentation entr(y/ies) " +
+                    $"[{string.Join(", ", summary.Documentation.Select(d => $"{d?.WorkflowName}/{d?.WorkflowJobId ?? "no id"}"))}]; " +
+                    $"using {doc?.WorkflowJobId ?? "first entry"} for workflowJobId {workflowJobId ?? "none"}.");
                 var assignee = summary.Assignees?.FirstOrDefault();
 
                 if (doc != null && IsWorkflowExcludedFromSync(doc.WorkflowName))
