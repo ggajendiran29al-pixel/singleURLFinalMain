@@ -55,17 +55,33 @@ namespace XOI_Integration.DataverseRepository
 
 
                 // Step 1: Try to find existing asset
+                var criteria = new FilterExpression(LogicalOperator.And);
+                criteria.AddCondition("msdyn_account", ConditionOperator.Equal, customerId);
+
+                if (!string.IsNullOrWhiteSpace(asset.Serial))
+                {
+                    criteria.AddCondition("sis_serialid", ConditionOperator.Equal, asset.Serial);
+                }
+                else
+                {
+                    // A dataplate read without a serial number used to put a null into an
+                    // Equal condition, which Dataverse rejects — and that exception aborted
+                    // the whole webhook, notes included. Without a serial, match on the
+                    // serial-less asset with the same model and name for this account so
+                    // every serial-less asset of the customer is not treated as one.
+                    _log.LogInformation($"Asset {assetName} has no serial number — matching on model and name instead.");
+                    criteria.AddCondition("sis_serialid", ConditionOperator.Null);
+                    if (string.IsNullOrWhiteSpace(asset.Model))
+                        criteria.AddCondition("sis_model", ConditionOperator.Null);
+                    else
+                        criteria.AddCondition("sis_model", ConditionOperator.Equal, asset.Model);
+                    criteria.AddCondition("msdyn_name", ConditionOperator.Equal, assetName);
+                }
+
                 var query = new QueryExpression("msdyn_customerasset")
                 {
                     ColumnSet = new ColumnSet("msdyn_customerassetid"),
-                    Criteria = new FilterExpression(LogicalOperator.And)
-                    {
-                        Conditions =
-        {
-            new ConditionExpression("msdyn_account", ConditionOperator.Equal, customerId),
-            new ConditionExpression("sis_serialid", ConditionOperator.Equal, asset.Serial)
-        }
-                    }
+                    Criteria = criteria
                 };
 
 

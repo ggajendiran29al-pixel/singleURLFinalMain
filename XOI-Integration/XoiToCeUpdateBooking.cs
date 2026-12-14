@@ -37,7 +37,7 @@ namespace XOI_Integration
             DataverseApi.Initialize(
                 Environment.GetEnvironmentVariable("DataverseConnectionString"));
 
-            _log.LogWarning("XoiToCeUpdateBooking triggered. [build: notes-deeplinks-v2]");
+            _log.LogWarning("XoiToCeUpdateBooking triggered. [build: notes-deeplinks-v3]");
 
             string raw = await new StreamReader(req.Body).ReadToEndAsync();
             _log.LogInformation($"Webhook triggered: {raw}");
@@ -152,12 +152,28 @@ namespace XOI_Integration
                     var assetHandler =
                         new CustomerAssetDataHandler(_log);
 
-                    await assetHandler.HandleCustomerAssetDataAsync(
-                        assetData,
-                        jobInfo,
-                        jobId);
+                    // An asset problem (e.g. a dataplate with no serial number) used to throw
+                    // here and skip the booking note entirely. Assets and notes are separate
+                    // outcomes, so a failure in one must not cost the other.
+                    try
+                    {
+                        await assetHandler.HandleCustomerAssetDataAsync(
+                            assetData,
+                            jobInfo,
+                            jobId);
+                    }
+                    catch (Exception assetEx)
+                    {
+                        _log.LogError(assetEx, $"Customer asset processing failed for job {jobId}, workflowJobId {workflowJobId} — continuing with the booking note.");
+                    }
 
-                    
+                    _log.LogInformation(
+                        wfSummary == null
+                            ? "No workflow summary returned (empty, excluded or unreadable) — no booking note."
+                            : wfSummary.IsFilled()
+                                ? $"Workflow summary found for '{wfSummary.WorkflowName}' — writing booking note."
+                                : "Workflow summary is empty — no booking note.");
+
 
                     if (wfSummary != null && wfSummary.IsFilled())
                     {

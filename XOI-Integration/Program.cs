@@ -10,7 +10,12 @@ var host = new HostBuilder()
     .ConfigureFunctionsWebApplication()
     .ConfigureServices(services =>
     {
-        services.AddApplicationInsightsTelemetryWorkerService();
+        // Adaptive sampling is on by default and silently drops trace lines: a UAT run
+        // announced 6 assets but logged only 4 and lost its closing lines, which made a
+        // skipped step indistinguishable from a dropped log. Volume here is low, so keep
+        // every line.
+        services.AddApplicationInsightsTelemetryWorkerService(options =>
+            options.EnableAdaptiveSampling = false);
         services.ConfigureFunctionsApplicationInsights();
     })
     .ConfigureLogging(logging =>
