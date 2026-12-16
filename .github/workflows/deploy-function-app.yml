@@ -32,6 +32,10 @@ on:
         options:
           - uat
           - all-preprod
+      dry_run:
+        description: Check settings only (no build, no deploy)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,7 +54,7 @@ jobs:
         run: |
           if [ "$CHOICE" = "all-preprod" ]; then
             if [ -z "$PREPROD" ] || ! echo "$PREPROD" | jq -e 'type == "array" and length > 0' > /dev/null; then
-              echo "::error::Repository variable PREPROD_ENVIRONMENTS must be a JSON list of environment names, e.g. [\"preprod1\",\"preprod2\"]"
+              echo "::error::Repository variable PREPROD_ENVIRONMENTS is missing or not a JSON list. It must be a REPOSITORY variable (not inside an environment) listing GitHub Environment names, e.g. [\"preprod1\",\"preprod2\"]"
               exit 1
             fi
             list=$(echo "$PREPROD" | jq -c .)
@@ -62,6 +66,7 @@ jobs:
 
   # Builds once, so every app receives the identical package.
   build:
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out ${{ github.ref_name }}
@@ -89,6 +94,8 @@ jobs:
 
   deploy:
     needs: [targets, build]
+    # Runs after a successful build, or straight after targets on a dry run.
+    if: ${{ !cancelled() && needs.targets.result == 'success' && (inputs.dry_run || needs.build.result == 'success') }}
     runs-on: ubuntu-latest
     strategy:
       # One app failing must not cancel the others; each shows its own result.
@@ -99,6 +106,7 @@ jobs:
 
     steps:
       - name: Get the build
+        if: ${{ !inputs.dry_run }}
         uses: actions/download-artifact@v4
         with:
           name: function-app
@@ -119,6 +127,7 @@ jobs:
           fi
 
       - name: Deploy ${{ github.ref_name }} to ${{ vars.FUNCTION_APP_NAME }}
+        if: ${{ !inputs.dry_run }}
         uses: Azure/functions-action@v1
         with:
           app-name: ${{ vars.FUNCTION_APP_NAME }}
@@ -128,4 +137,4 @@ jobs:
       - name: Summary
         if: always()
         run: |
-          echo "- **${{ matrix.environment }}** (${{ vars.FUNCTION_APP_NAME }}): ${{ job.status }} — ${{ github.ref_name }} @ ${GITHUB_SHA::7}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **${{ matrix.environment }}** (${{ vars.FUNCTION_APP_NAME }}): ${{ inputs.dry_run && 'settings check' || 'deploy' }} ${{ job.status }} — ${{ github.ref_name }} @ ${GITHUB_SHA::7}" >> "$GITHUB_STEP_SUMMARY"
