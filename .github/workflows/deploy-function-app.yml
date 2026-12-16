@@ -1,12 +1,20 @@
-# Builds XOI-Integration and deploys it to a Function App.
+# Builds XOI-Integration once and deploys it to one or more Function Apps.
 #
 # Run manually: GitHub -> Actions -> "Deploy Function App" -> Run workflow, then pick
-#   - "Use workflow from": the branch to deploy (e.g. Migrate-DotNet10-Isolated)
-#   - environment: which Function App to deploy to
+#   - "Use workflow from": the branch to deploy (e.g. Fix-Notes-And-DeepLinks)
+#   - environment:
+#       uat          -> the UAT Function App only
+#       all-preprod  -> every environment listed in the repository variable
+#                       PREPROD_ENVIRONMENTS, in parallel
 #
 # Each target is a GitHub Environment (Settings -> Environments) holding:
 #   - variable FUNCTION_APP_NAME                 e.g. xoi-integration-uat
 #   - secret   AZURE_FUNCTIONAPP_PUBLISH_PROFILE  the app's downloaded publish profile
+#
+# PREPROD_ENVIRONMENTS is a REPOSITORY variable (Settings -> Secrets and variables ->
+# Actions -> Variables) holding a JSON list of those environment names, e.g.
+#   ["preprod1","preprod2","preprod3","preprod4","preprod5"]
+# Adding or removing a pre-prod app is an edit to that variable, not to this file.
 #
 # The Function App's runtime settings (FUNCTIONS_WORKER_RUNTIME, .NET version) must
 # match the branch being deployed — this workflow deploys code only, it does not
@@ -23,15 +31,38 @@ on:
         required: true
         options:
           - uat
+          - all-preprod
 
 permissions:
   contents: read
 
 jobs:
-  deploy:
+  # Works out which GitHub Environments this run deploys to.
+  targets:
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
+    outputs:
+      list: ${{ steps.pick.outputs.list }}
+    steps:
+      - id: pick
+        env:
+          CHOICE: ${{ inputs.environment }}
+          PREPROD: ${{ vars.PREPROD_ENVIRONMENTS }}
+        run: |
+          if [ "$CHOICE" = "all-preprod" ]; then
+            if [ -z "$PREPROD" ] || ! echo "$PREPROD" | jq -e 'type == "array" and length > 0' > /dev/null; then
+              echo "::error::Repository variable PREPROD_ENVIRONMENTS must be a JSON list of environment names, e.g. [\"preprod1\",\"preprod2\"]"
+              exit 1
+            fi
+            list=$(echo "$PREPROD" | jq -c .)
+          else
+            list=$(jq -cn --arg e "$CHOICE" '[$e]')
+          fi
+          echo "Deploying to: $list"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
 
+  # Builds once, so every app receives the identical package.
+  build:
+    runs-on: ubuntu-latest
     steps:
       - name: Check out ${{ github.ref_name }}
         uses: actions/checkout@v4
@@ -46,9 +77,55 @@ jobs:
       - name: Build
         run: dotnet publish XOI-Integration/XOI-Integration.csproj -c Release -o ./output
 
+      - name: Keep the build for the deploy jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: function-app
+          path: ./output
+          # The isolated worker's output includes the .azurefunctions folder, which
+          # upload-artifact skips by default; without it the app has no functions.
+          include-hidden-files: true
+          retention-days: 7
+
+  deploy:
+    needs: [targets, build]
+    runs-on: ubuntu-latest
+    strategy:
+      # One app failing must not cancel the others; each shows its own result.
+      fail-fast: false
+      matrix:
+        environment: ${{ fromJSON(needs.targets.outputs.list) }}
+    environment: ${{ matrix.environment }}
+
+    steps:
+      - name: Get the build
+        uses: actions/download-artifact@v4
+        with:
+          name: function-app
+          path: ./output
+
+      - name: Check environment settings
+        env:
+          APP: ${{ vars.FUNCTION_APP_NAME }}
+          HAS_PROFILE: ${{ secrets.AZURE_FUNCTIONAPP_PUBLISH_PROFILE != '' }}
+        run: |
+          if [ -z "$APP" ]; then
+            echo "::error::GitHub Environment '${{ matrix.environment }}' has no FUNCTION_APP_NAME variable."
+            exit 1
+          fi
+          if [ "$HAS_PROFILE" != "true" ]; then
+            echo "::error::GitHub Environment '${{ matrix.environment }}' has no AZURE_FUNCTIONAPP_PUBLISH_PROFILE secret."
+            exit 1
+          fi
+
       - name: Deploy ${{ github.ref_name }} to ${{ vars.FUNCTION_APP_NAME }}
         uses: Azure/functions-action@v1
         with:
           app-name: ${{ vars.FUNCTION_APP_NAME }}
           package: ./output
           publish-profile: ${{ secrets.AZURE_FUNCTIONAPP_PUBLISH_PROFILE }}
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "- **${{ matrix.environment }}** (${{ vars.FUNCTION_APP_NAME }}): ${{ job.status }} — ${{ github.ref_name }} @ ${GITHUB_SHA::7}" >> "$GITHUB_STEP_SUMMARY"
