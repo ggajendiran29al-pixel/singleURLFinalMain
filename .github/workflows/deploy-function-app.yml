@@ -32,6 +32,7 @@ on:
         options:
           - uat
           - all-preprod
+          - Gold-1140
       dry_run:
         description: Check settings only (no build, no deploy)
         type: boolean
