@@ -36,6 +36,7 @@ on:
           # Production, one organisation per entry. Each is its own GitHub
           # Environment; add Required reviewers to it so a deploy waits for approval.
           - Gold-1140
+          - Mock2-1140
       dry_run:
         description: Check settings only (no build, no deploy)
         type: boolean
