@@ -6,6 +6,7 @@
 #       uat          -> the UAT Function App only
 #       all-preprod  -> every environment listed in the repository variable
 #                       PREPROD_ENVIRONMENTS, in parallel
+#       Gold-1140    -> that one production organisation only
 #
 # Each target is a GitHub Environment (Settings -> Environments) holding:
 #   - variable FUNCTION_APP_NAME                 e.g. xoi-integration-uat
@@ -32,6 +33,9 @@ on:
         options:
           - uat
           - all-preprod
+          # Production, one organisation per entry. Each is its own GitHub
+          # Environment; add Required reviewers to it so a deploy waits for approval.
+          - Gold-1140
       dry_run:
         description: Check settings only (no build, no deploy)
         type: boolean
