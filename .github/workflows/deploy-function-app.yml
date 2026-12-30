@@ -38,6 +38,7 @@ on:
           - Gold-1140
           - Mock2-1140
           - Prod-1140
+          - Prod-1110
       dry_run:
         description: Check settings only (no build, no deploy)
         type: boolean
